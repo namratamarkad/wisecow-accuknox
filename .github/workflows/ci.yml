@@ -1,0 +1,95 @@
+name: Wisecow
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Test the scripts and render Kubernetes resources
+        run: |
+          python3 -B -m unittest discover -s tests -v
+          kubectl kustomize k8s
+          bash -n wisecow.sh
+
+      - name: Build and test the container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t wisecow:local .
+          docker run -d --name wisecow --read-only --cap-drop ALL --security-opt no-new-privileges \
+            -p 127.0.0.1:4499:4499 wisecow:local
+          trap 'docker rm -f wisecow' EXIT
+          curl --retry 8 --retry-connrefused --max-time 5 -fsS http://127.0.0.1:4499/ -o /dev/null
+          python3 tests/smoke.py
+
+      - name: Publish the tested image to GitHub Container Registry
+        id: publish
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tag="$image:$GITHUB_SHA"
+          echo "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag wisecow:local "$tag"
+          docker push "$tag"
+          digest=$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -er '.digest')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image=$image@$digest" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency: wisecow-production
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Roll out the published digest
+        shell: bash
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+          ENABLE_TLS: ${{ vars.ENABLE_TLS }}
+        run: |
+          set -euo pipefail
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "Skipping deployment because main has moved on."
+            exit 0
+          fi
+          export KUBECONFIG="$RUNNER_TEMP/wisecow-config"
+          umask 077
+          trap 'rm -f "$KUBECONFIG"' EXIT
+          printf '%s\n' "${KUBE_CONFIG:?Configure the production KUBE_CONFIG secret}" > "$KUBECONFIG"
+          kubectl -n wisecow apply -f k8s/service.yaml
+          kubectl set image --local -f k8s/deployment.yaml "wisecow=${IMAGE:?Missing image digest}" -o yaml \
+            | kubectl -n wisecow apply -f -
+          kubectl -n wisecow rollout status deployment/wisecow --timeout=180s
+          if [[ "$ENABLE_TLS" == "true" ]]; then
+            kubectl -n wisecow apply -f k8s/ingress.yaml
+          fi
